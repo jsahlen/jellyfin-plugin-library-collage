@@ -241,14 +241,22 @@ public class CollageService
             IncludeItemTypes = GetItemTypes(folder.CollectionType),
             Recursive = true,
             IsVirtualItem = false,
+            CollapseBoxSetItems = false,
             DtoOptions = new DtoOptions(false)
         };
 
-        var items = folder.GetItemList(query)
+        var all = folder.GetItemList(query);
+        var items = all
             .Select(item => (Item: item, Image: item.GetImageInfo(ImageType.Primary, 0)))
             .Where(x => x.Image is not null && x.Image.IsLocalFile && File.Exists(x.Image.Path))
             .Select(x => (x.Item, x.Image!.Path))
             .ToList();
+
+        _logger.LogDebug(
+            "Library Collage: {Library}: {Total} items found, {Usable} with a usable poster",
+            folder.Name,
+            all.Count,
+            items.Count);
 
         IEnumerable<(BaseItem Item, string Path)> ordered = config.SelectionMode switch
         {
