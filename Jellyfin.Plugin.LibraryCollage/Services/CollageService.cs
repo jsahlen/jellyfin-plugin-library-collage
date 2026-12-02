@@ -10,6 +10,7 @@ using Jellyfin.Plugin.LibraryCollage.Rendering;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.IO;
 using Microsoft.Extensions.Logging;
@@ -27,6 +28,7 @@ public class CollageService
     private const string ImageFileName = "poster.jpg";
 
     private readonly ILibraryManager _libraryManager;
+    private readonly IPlaylistManager _playlistManager;
     private readonly IFileSystem _fileSystem;
     private readonly ManagedImageStore _store;
     private readonly CustomFontStore _fontStore;
@@ -36,13 +38,15 @@ public class CollageService
     /// Initializes a new instance of the <see cref="CollageService"/> class.
     /// </summary>
     /// <param name="libraryManager">The library manager.</param>
+    /// <param name="playlistManager">The playlist manager.</param>
     /// <param name="fileSystem">The file system.</param>
     /// <param name="store">The managed image store.</param>
     /// <param name="fontStore">The custom font store.</param>
     /// <param name="logger">The logger.</param>
-    public CollageService(ILibraryManager libraryManager, IFileSystem fileSystem, ManagedImageStore store, CustomFontStore fontStore, ILogger<CollageService> logger)
+    public CollageService(ILibraryManager libraryManager, IPlaylistManager playlistManager, IFileSystem fileSystem, ManagedImageStore store, CustomFontStore fontStore, ILogger<CollageService> logger)
     {
         _libraryManager = libraryManager;
+        _playlistManager = playlistManager;
         _fileSystem = fileSystem;
         _store = store;
         _fontStore = fontStore;
@@ -58,7 +62,7 @@ public class CollageService
     public IReadOnlyList<LibraryStatus> GetLibraries()
     {
         var config = Config;
-        return GetCollectionFolders()
+        return GetLibraryFolders()
             .Select(folder =>
             {
                 var setting = GetSetting(config, folder);
@@ -66,7 +70,7 @@ public class CollageService
                 {
                     Id = folder.Id,
                     Name = folder.Name,
-                    CollectionType = folder.CollectionType?.ToString(),
+                    CollectionType = GetCollectionType(folder)?.ToString(),
                     Enabled = setting.Enabled,
                     ForceOverwrite = setting.ForceOverwrite,
                     TextStyle = setting.TextStyle?.ToString(),
@@ -86,7 +90,7 @@ public class CollageService
     public async Task GenerateAllAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var config = Config;
-        var folders = GetCollectionFolders().Where(f => GetSetting(config, f).Enabled).ToList();
+        var folders = GetLibraryFolders().Where(f => GetSetting(config, f).Enabled).ToList();
 
         for (var i = 0; i < folders.Count; i++)
         {
@@ -112,7 +116,7 @@ public class CollageService
     /// <returns>The JPEG, or <c>null</c> if the library is unknown or has too few posters.</returns>
     public byte[]? RenderPreview(Guid libraryId)
     {
-        var folder = GetCollectionFolders().FirstOrDefault(f => f.Id == libraryId);
+        var folder = GetLibraryFolders().FirstOrDefault(f => f.Id == libraryId);
         if (folder is null)
         {
             return null;
@@ -132,13 +136,13 @@ public class CollageService
     /// <returns>What happened.</returns>
     public async Task<GenerateResult> GenerateOneAsync(Guid libraryId, CancellationToken cancellationToken)
     {
-        var folder = GetCollectionFolders().FirstOrDefault(f => f.Id == libraryId);
+        var folder = GetLibraryFolders().FirstOrDefault(f => f.Id == libraryId);
         return folder is null
             ? GenerateResult.NotFound
             : await GenerateAsync(folder, Config, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<GenerateResult> GenerateAsync(CollectionFolder folder, PluginConfiguration config, CancellationToken cancellationToken)
+    private async Task<GenerateResult> GenerateAsync(Folder folder, PluginConfiguration config, CancellationToken cancellationToken)
     {
         var setting = GetSetting(config, folder);
         var state = GetImageState(folder);
@@ -191,7 +195,7 @@ public class CollageService
         return GenerateResult.Generated;
     }
 
-    private ImageState GetImageState(CollectionFolder folder)
+    private ImageState GetImageState(Folder folder)
     {
         var current = folder.GetImageInfo(ImageType.Primary, 0);
         if (current is null || !current.IsLocalFile || !File.Exists(current.Path))
@@ -234,18 +238,9 @@ public class CollageService
         }
     }
 
-    private List<string> SelectPosters(CollectionFolder folder, PluginConfiguration config, int count)
+    private List<string> SelectPosters(Folder folder, PluginConfiguration config, int count)
     {
-        var query = new InternalItemsQuery
-        {
-            IncludeItemTypes = GetItemTypes(folder.CollectionType),
-            Recursive = true,
-            IsVirtualItem = false,
-            CollapseBoxSetItems = false,
-            DtoOptions = new DtoOptions(false)
-        };
-
-        var all = folder.GetItemList(query);
+        var all = GetCandidateItems(folder);
         var items = all
             .Select(item => (Item: item, Image: item.GetImageInfo(ImageType.Primary, 0)))
             .Where(x => x.Image is not null && x.Image.IsLocalFile && File.Exists(x.Image.Path))
@@ -284,6 +279,32 @@ public class CollageService
         return copy;
     }
 
+    private IReadOnlyList<BaseItem> GetCandidateItems(Folder folder)
+    {
+        if (GetCollectionType(folder) == CollectionType.playlists)
+        {
+            return _libraryManager.GetItemList(new InternalItemsQuery
+                {
+                    IncludeItemTypes = [BaseItemKind.Playlist],
+                    DtoOptions = new DtoOptions(false)
+                })
+                .OfType<Playlist>()
+                .Where(p => p.OpenAccess)
+                .ToList<BaseItem>();
+        }
+
+        return folder.GetItemList(new InternalItemsQuery
+        {
+            IncludeItemTypes = GetItemTypes(GetCollectionType(folder)),
+            Recursive = true,
+            IsVirtualItem = false,
+            CollapseBoxSetItems = false,
+            DtoOptions = new DtoOptions(false)
+        });
+    }
+
+    private static CollectionType? GetCollectionType(Folder folder) => (folder as ICollectionFolder)?.CollectionType;
+
     private static BaseItemKind[] GetItemTypes(CollectionType? collectionType) => collectionType switch
     {
         CollectionType.movies => [BaseItemKind.Movie],
@@ -313,16 +334,22 @@ public class CollageService
     private static SKColor? ParseColor(string? hex)
         => !string.IsNullOrWhiteSpace(hex) && SKColor.TryParse(hex, out var color) ? color : null;
 
-    private static LibrarySetting GetSetting(PluginConfiguration config, CollectionFolder folder)
+    private static LibrarySetting GetSetting(PluginConfiguration config, Folder folder)
     {
         return config.Libraries.FirstOrDefault(l => l.LibraryId == folder.Id)
-            ?? new LibrarySetting { LibraryId = folder.Id, Enabled = folder.CollectionType == CollectionType.movies };
+            ?? new LibrarySetting { LibraryId = folder.Id, Enabled = GetCollectionType(folder) == CollectionType.movies };
     }
 
-    private IEnumerable<CollectionFolder> GetCollectionFolders()
+    // The Playlists entry is not a virtual folder. Every user's Playlists view shows this folder's
+    // Primary image when it has one (DtoService.AddInheritedImages).
+    private IEnumerable<Folder> GetLibraryFolders()
     {
-        return _libraryManager.GetVirtualFolders()
+        var folders = _libraryManager.GetVirtualFolders()
             .Select(vf => Guid.TryParse(vf.ItemId, out var id) ? _libraryManager.GetItemById(id) : null)
-            .OfType<CollectionFolder>();
+            .OfType<CollectionFolder>()
+            .Cast<Folder>();
+
+        var playlists = _playlistManager.GetPlaylistsFolder();
+        return playlists is null ? folders : folders.Append(playlists);
     }
 }
